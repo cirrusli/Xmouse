@@ -18,8 +18,8 @@ use windows_sys::Win32::{
     System::{
         DataExchange::{
             CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-            GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-            SetClipboardData,
+            GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+            OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{
@@ -37,6 +37,7 @@ const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ClipboardSnapshot {
+    pub sequence: u32,
     formats: Vec<SnapshotFormat>,
 }
 
@@ -50,7 +51,7 @@ struct SnapshotFormat {
 pub struct ClipboardService {
     storage: Storage,
     config: Arc<RwLock<AppConfig>>,
-    ignored_updates: Arc<AtomicU32>,
+    own_sequence: Arc<AtomicU32>,
     suspended_capture: Arc<AtomicU32>,
 }
 
@@ -59,33 +60,9 @@ impl ClipboardService {
         Self {
             storage,
             config,
-            ignored_updates: Arc::new(AtomicU32::new(0)),
+            own_sequence: Arc::new(AtomicU32::new(0)),
             suspended_capture: Arc::new(AtomicU32::new(0)),
         }
-    }
-
-    pub fn ignore_next_updates(&self, count: u32) {
-        self.ignored_updates.fetch_add(count, Ordering::AcqRel);
-    }
-
-    pub fn clear_ignored_updates(&self) {
-        self.ignored_updates.store(0, Ordering::Release);
-    }
-
-    pub fn consume_ignored_update(&self) -> bool {
-        let mut current = self.ignored_updates.load(Ordering::Acquire);
-        while current > 0 {
-            match self.ignored_updates.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(next) => current = next,
-            }
-        }
-        false
     }
 
     pub fn is_capture_suspended(&self) -> bool {
@@ -99,9 +76,20 @@ impl ClipboardService {
         }
     }
 
-    pub fn read_current_text(&self) -> Result<Option<String>> {
+    pub fn read_current_text(
+        &self,
+        expected: &mut Option<u32>,
+        accept_owner: impl FnOnce(HWND) -> bool,
+    ) -> Result<Option<String>> {
         let guard = ClipboardGuard::open_with_retry(ptr::null_mut())?;
-        let text = read_unicode_text();
+        // A single Ctrl+C can bump the sequence several times while writing
+        // different formats. Only claim the completed write under OpenClipboard.
+        claim_temporary_copy(expected, unsafe { GetClipboardSequenceNumber() }, || {
+            accept_owner(unsafe { GetClipboardOwner() })
+        })?;
+        let text = read_unicode_text(MAX_CLIPBOARD_SNAPSHOT_BYTES);
+        // A delayed-rendering owner can materialize the text during GetClipboardData.
+        *expected = Some(unsafe { GetClipboardSequenceNumber() });
         drop(guard);
         text
     }
@@ -116,7 +104,11 @@ impl ClipboardService {
         snapshot
     }
 
-    pub fn restore_snapshot(&self, snapshot: &ClipboardSnapshot) -> Result<()> {
+    pub fn restore_snapshot(
+        &self,
+        snapshot: &ClipboardSnapshot,
+        expected: Option<u32>,
+    ) -> Result<()> {
         let mut prepared = Vec::with_capacity(snapshot.formats.len());
         for item in &snapshot.formats {
             let global = allocate_and_copy(item.bytes.as_ptr(), item.bytes.len())
@@ -128,87 +120,133 @@ impl ClipboardService {
         }
 
         let guard = ClipboardGuard::open_for_restore(ptr::null_mut())?;
-        unsafe {
-            if EmptyClipboard() == 0 {
-                bail!("清空临时剪贴板失败 (Win32 {})", GetLastError());
-            }
+        if !can_restore(expected, unsafe { GetClipboardSequenceNumber() }) {
+            // A new copy happened while preparing the old formats. It now belongs to the user.
+            return Ok(());
         }
-        for item in &mut prepared {
-            let global = item.global.context("待恢复的剪贴板内存已丢失")?;
+        self.publish(guard, &mut prepared)
+    }
+
+    fn publish(&self, _guard: ClipboardGuard, prepared: &mut [PreparedFormat]) -> Result<()> {
+        if unsafe { EmptyClipboard() } == 0 {
+            bail!("无法清空剪贴板 (Win32 {})", unsafe {
+                GetLastError()
+            });
+        }
+        for item in prepared {
+            let global = item.global.context("剪贴板格式未准备好")?;
             if unsafe { SetClipboardData(item.format, global as HANDLE) }.is_null() {
-                bail!("恢复剪贴板格式 {} 失败 (Win32 {})", item.format, unsafe {
-                    GetLastError()
-                });
+                let error = unsafe { GetLastError() };
+                self.mark_own_write();
+                bail!("写入剪贴板格式 {} 失败 (Win32 {})", item.format, error);
             }
-            // SetClipboardData transfers ownership to the system on success.
             item.global = None;
         }
-        drop(guard);
+        self.mark_own_write();
         Ok(())
     }
 
-    pub fn capture_current(&self) -> Result<()> {
-        let config = self.config.read().expect("config poisoned").clone();
-        if !config.history.capture {
-            return Ok(());
+    fn mark_own_write(&self) {
+        self.own_sequence
+            .store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
+    }
+
+    pub fn capture_current(&self, last: &mut u32) -> Result<bool> {
+        let history = self.config.read().expect("config poisoned").history.clone();
+        if !history.capture || self.is_capture_suspended() {
+            return Ok(false);
         }
-        let _guard = ClipboardGuard::open_with_retry(ptr::null_mut())?;
-        if clipboard_requests_exclusion()? {
-            return Ok(());
+        let guard = ClipboardGuard::open_with_retry(ptr::null_mut())?;
+        // A queued notification is a wake-up, not a snapshot. Re-check the actual
+        // clipboard under the lock, including any intervening temporary search.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if !should_capture(
+            sequence,
+            *last,
+            self.own_sequence.load(Ordering::Acquire),
+            self.is_capture_suspended(),
+        ) || clipboard_requests_exclusion()?
+        {
+            return Ok(false);
         }
         let source = clipboard_source_process_name().unwrap_or_default();
-        if config
-            .history
+        if history
             .excluded_processes
             .iter()
             .any(|item| item.eq_ignore_ascii_case(&source))
         {
-            return Ok(());
+            return Ok(false);
         }
-
-        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) } != 0
-            && let Some(text) = read_unicode_text()?
-        {
-            self.storage.store(ClipPayload::Text(text), &source)?;
-            return Ok(());
-        }
-
-        let png_format = register_format("PNG");
-        let max_input = config.history.max_image_input_mib * 1024 * 1024;
-        if png_format != 0
-            && unsafe { IsClipboardFormatAvailable(png_format) } != 0
-            && let Some(bytes) = read_global_bytes(png_format, max_input)?
-        {
-            let png = normalize_image_to_png(&bytes, true, max_input)?;
-            self.storage.store(ClipPayload::ImagePng(png), &source)?;
-            return Ok(());
-        }
-
-        for format in [CF_DIBV5 as u32, CF_DIB as u32] {
-            if unsafe { IsClipboardFormatAvailable(format) } != 0
-                && let Some(bytes) = read_global_bytes(format, max_input)?
-            {
-                let png = normalize_image_to_png(&bytes, false, max_input)?;
-                self.storage.store(ClipPayload::ImagePng(png), &source)?;
-                return Ok(());
+        let max_input = history.max_image_input_mib * 1024 * 1024;
+        let data = read_capture(max_input, history.max_text_bytes)?;
+        // Delayed rendering may itself advance the sequence.
+        *last = unsafe { GetClipboardSequenceNumber() };
+        drop(guard);
+        let Some(data) = data else {
+            return Ok(false);
+        };
+        let payload = match data {
+            Captured::Text(text) => ClipPayload::Text(text),
+            Captured::Image(bytes, is_png) => {
+                ClipPayload::ImagePng(normalize_image_to_png(&bytes, is_png, max_input)?)
             }
-        }
-        Ok(())
+        };
+        self.storage.store(payload, &source)?;
+        Ok(true)
     }
 
     pub fn set_payload(&self, payload: &ClipPayload) -> Result<()> {
-        let _guard = ClipboardGuard::open_with_retry(ptr::null_mut())?;
-        self.ignore_next_updates(1);
-        unsafe {
-            if EmptyClipboard() == 0 {
-                bail!("清空剪贴板失败");
-            }
-        }
-        match payload {
-            ClipPayload::Text(text) => set_unicode_text(text),
-            ClipPayload::ImagePng(png) => set_png_image(png),
+        // Converting an invalid PNG must not destroy the previous clipboard.
+        let mut prepared = prepare_payload(payload)?;
+        let guard = ClipboardGuard::open_with_retry(ptr::null_mut())?;
+        self.publish(guard, &mut prepared)
+    }
+}
+
+fn claim_temporary_copy(
+    expected: &mut Option<u32>,
+    current: u32,
+    accept_owner: impl FnOnce() -> bool,
+) -> Result<()> {
+    if !can_restore(*expected, current) {
+        bail!("剪贴板已再次更新，取消临时搜索");
+    }
+    if expected.is_none() && !accept_owner() {
+        bail!("无法确认剪贴板来自目标应用，取消临时搜索");
+    }
+    *expected = Some(current);
+    Ok(())
+}
+
+fn can_restore(expected: Option<u32>, current: u32) -> bool {
+    expected.is_none_or(|sequence| sequence == current)
+}
+
+fn should_capture(sequence: u32, last: u32, own: u32, suspended: bool) -> bool {
+    !suspended && (sequence == 0 || (sequence != last && sequence != own))
+}
+
+enum Captured {
+    Text(String),
+    Image(Vec<u8>, bool),
+}
+
+fn read_capture(max_input: u64, max_text: usize) -> Result<Option<Captured>> {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) } != 0
+        && let Some(text) = read_unicode_text(max_text)?
+    {
+        return Ok(Some(Captured::Text(text)));
+    }
+    let png = register_format("PNG");
+    for format in [png, CF_DIBV5 as u32, CF_DIB as u32] {
+        if format != 0
+            && unsafe { IsClipboardFormatAvailable(format) } != 0
+            && let Some(bytes) = read_global_bytes(format, max_input)?
+        {
+            return Ok(Some(Captured::Image(bytes, format == png)));
         }
     }
+    Ok(None)
 }
 
 pub struct CaptureSuspension {
@@ -349,7 +387,10 @@ fn capture_snapshot() -> Result<ClipboardSnapshot> {
         );
     }
 
-    Ok(ClipboardSnapshot { formats })
+    Ok(ClipboardSnapshot {
+        sequence: unsafe { GetClipboardSequenceNumber() },
+        formats,
+    })
 }
 
 fn can_safely_omit_handle_formats(unsupported: &[u32], formats: &[SnapshotFormat]) -> bool {
@@ -409,7 +450,7 @@ fn clipboard_requests_exclusion() -> Result<bool> {
     Ok(value == 0)
 }
 
-fn read_unicode_text() -> Result<Option<String>> {
+fn read_unicode_text(max_bytes: usize) -> Result<Option<String>> {
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT as u32) };
     if handle.is_null() {
         return Ok(None);
@@ -423,16 +464,19 @@ fn read_unicode_text() -> Result<Option<String>> {
     if pointer.is_null() {
         return Ok(None);
     }
-    let max_units = size / 2;
+    let max_units = (size / 2).min(max_bytes.saturating_add(1));
     let units = unsafe { std::slice::from_raw_parts(pointer, max_units) };
     let length = units
         .iter()
         .position(|unit| *unit == 0)
         .unwrap_or(max_units);
-    let text = String::from_utf16_lossy(&units[..length]);
+    let text = (length <= max_bytes).then(|| String::from_utf16_lossy(&units[..length]));
     unsafe {
         GlobalUnlock(global);
     }
+    let text = text
+        .filter(|text| text.len() <= max_bytes)
+        .context("剪贴板文本超过单条限制")?;
     Ok(Some(text))
 }
 
@@ -460,43 +504,29 @@ fn read_global_bytes(format: u32, maximum: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn set_unicode_text(text: &str) -> Result<()> {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    wide.push(0);
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-    let global = allocate_and_copy(wide.as_ptr() as *const u8, bytes)?;
-    let result = unsafe { SetClipboardData(CF_UNICODETEXT as u32, global as HANDLE) };
-    if result.is_null() {
-        unsafe {
-            GlobalFree(global);
+fn prepare_payload(payload: &ClipPayload) -> Result<Vec<PreparedFormat>> {
+    let prepare = |format, bytes: &[u8]| -> Result<PreparedFormat> {
+        Ok(PreparedFormat {
+            format,
+            global: Some(allocate_and_copy(bytes.as_ptr(), bytes.len())?),
+        })
+    };
+    match payload {
+        ClipPayload::Text(text) => {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let bytes =
+                unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+            Ok(vec![prepare(CF_UNICODETEXT as u32, bytes)?])
         }
-        bail!("写入文本剪贴板失败");
-    }
-    Ok(())
-}
-
-fn set_png_image(png: &[u8]) -> Result<()> {
-    let png_format = register_format("PNG");
-    if png_format == 0 {
-        bail!("注册 PNG 剪贴板格式失败");
-    }
-    let png_global = allocate_and_copy(png.as_ptr(), png.len())?;
-    if unsafe { SetClipboardData(png_format, png_global as HANDLE) }.is_null() {
-        unsafe {
-            GlobalFree(png_global);
+        ClipPayload::ImagePng(png) => {
+            let dib = png_to_dib(png)?;
+            let format = register_format("PNG");
+            if format == 0 {
+                bail!("注册 PNG 剪贴板格式失败");
+            }
+            Ok(vec![prepare(format, png)?, prepare(CF_DIB as u32, &dib)?])
         }
-        bail!("写入 PNG 剪贴板失败");
     }
-
-    let dib = png_to_dib(png)?;
-    let dib_global = allocate_and_copy(dib.as_ptr(), dib.len())?;
-    if unsafe { SetClipboardData(CF_DIB as u32, dib_global as HANDLE) }.is_null() {
-        unsafe {
-            GlobalFree(dib_global);
-        }
-        bail!("写入 DIB 剪贴板失败");
-    }
-    Ok(())
 }
 
 fn allocate_and_copy(source: *const u8, length: usize) -> Result<HGLOBAL> {
@@ -570,6 +600,39 @@ mod tests {
     use std::{collections::BTreeMap, fs, sync::RwLock, time::SystemTime};
 
     #[test]
+    fn clipboard_sequence_filters_duplicates_not_unrelated_updates() {
+        assert!(!should_capture(12, 11, 12, false));
+        assert!(!should_capture(13, 13, 12, false));
+        assert!(!should_capture(14, 13, 12, true));
+        assert!(should_capture(15, 13, 12, false));
+        assert!(should_capture(1, u32::MAX, 12, false));
+        assert!(should_capture(0, 0, 0, false));
+    }
+
+    #[test]
+    fn only_claim_a_completed_copy_from_the_search_target() {
+        let mut temporary = None;
+        assert!(claim_temporary_copy(&mut temporary, 11, || false).is_err());
+        assert_eq!(temporary, None);
+        claim_temporary_copy(&mut temporary, 14, || true).unwrap();
+        assert_eq!(temporary, Some(14));
+        assert!(claim_temporary_copy(&mut temporary, 15, || true).is_err());
+        assert!(!can_restore(temporary, 15));
+    }
+
+    #[test]
+    fn late_search_restore_preserves_newer_copies() {
+        assert!(can_restore(Some(12), 12));
+        assert!(!can_restore(Some(12), 13));
+        assert!(!can_restore(Some(u32::MAX), 1));
+    }
+
+    #[test]
+    fn invalid_image_fails_before_opening_or_emptying_clipboard() {
+        assert!(prepare_payload(&ClipPayload::ImagePng(vec![1, 2, 3])).is_err());
+    }
+
+    #[test]
     fn only_omits_bitmap_handles_when_a_dib_copy_exists() {
         let dib = vec![SnapshotFormat {
             format: CF_DIB as u32,
@@ -631,6 +694,7 @@ mod tests {
             let html_format = register_format("HTML Format");
             let source_format = register_format("Chromium internal source URL");
             let fixture = ClipboardSnapshot {
+                sequence: 0,
                 formats: vec![
                     SnapshotFormat {
                         format: CF_UNICODETEXT as u32,
@@ -647,7 +711,7 @@ mod tests {
                     },
                 ],
             };
-            service.restore_snapshot(&fixture)?;
+            service.restore_snapshot(&fixture, None)?;
             thread::sleep(Duration::from_millis(100));
             let original = service.snapshot_current()?;
 
@@ -656,7 +720,7 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_millis(500);
             let mut observed_probe = None;
             while std::time::Instant::now() < deadline {
-                observed_probe = service.read_current_text()?;
+                observed_probe = service.read_current_text(&mut None, |_| true)?;
                 if observed_probe.as_deref() == Some(probe) {
                     break;
                 }
@@ -666,7 +730,7 @@ mod tests {
                 bail!("temporary clipboard text was not observable");
             }
 
-            service.restore_snapshot(&original)?;
+            service.restore_snapshot(&original, None)?;
             thread::sleep(Duration::from_millis(100));
             let restored = service.snapshot_current()?;
             if as_map(restored) != as_map(original) {
@@ -675,7 +739,7 @@ mod tests {
             Ok(())
         })();
 
-        let user_restore = service.restore_snapshot(&user_clipboard);
+        let user_restore = service.restore_snapshot(&user_clipboard, None);
         thread::sleep(Duration::from_millis(100));
         fs::remove_dir_all(root).unwrap();
         user_restore.unwrap();

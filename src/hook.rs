@@ -3,6 +3,7 @@ use crate::{
     config::{AppConfig, GestureGuardConfig, TriggerButton},
     gesture::Point as GesturePoint,
     gesture_lifecycle::{RecoveryReason, SessionWatchdog, WATCHDOG_INTERVAL_MS},
+    gesture_session::{Overlay, Release, Session, Thresholds},
 };
 use anyhow::{Result, bail};
 use std::{
@@ -32,10 +33,10 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_STYLE, GetAncestor,
-            GetClassNameW, GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongPtrW,
-            GetWindowRect, GetWindowThreadProcessId, HHOOK, IsIconic, IsZoomed, KillTimer,
-            LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SetTimer,
-            SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+            GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetShellWindow,
+            GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HHOOK, IsIconic, IsZoomed,
+            KillTimer, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW,
+            SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
             WINEVENT_SKIPOWNPROCESS, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
             WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CAPTION, WindowFromPoint,
         },
@@ -59,6 +60,7 @@ const HOOK_REFRESH_INTERVAL_MS: u32 = 30_000;
 
 #[derive(Debug)]
 pub struct StrokeRequest {
+    pub target_pid: u32,
     pub points: Vec<GesturePoint>,
     pub target_hwnd: isize,
 }
@@ -66,9 +68,8 @@ pub struct StrokeRequest {
 #[derive(Debug)]
 pub enum HookCommand {
     Stroke(StrokeRequest),
-    Replay {
-        button: TriggerButton,
-        attempted_samples: Option<usize>,
+    TooShort {
+        sample_count: usize,
     },
     Cancelled {
         sample_count: usize,
@@ -93,19 +94,9 @@ pub struct UiStrokeBegin {
 
 struct Candidate {
     session_id: usize,
-    button: TriggerButton,
-    started_at: Instant,
-    start: UiPoint,
-    last: UiPoint,
-    points: Vec<GesturePoint>,
-    path_length: f32,
-    max_distance_px: f32,
-    activation_distance_px: f32,
-    minimum_stroke_length_px: f32,
-    active: bool,
-    activation_delay_ms: u32,
+    session: Session,
     target_hwnd: isize,
-    last_overlay_post: Instant,
+    target_pid: u32,
     watchdog: SessionWatchdog,
 }
 
@@ -118,6 +109,7 @@ struct HookContext {
     state: Mutex<HookState>,
     config: Arc<RwLock<AppConfig>>,
     command_sender: Sender<HookCommand>,
+    clicks: Sender<Click>,
     ui_hwnd: AtomicIsize,
     active_session: AtomicUsize,
     active_button: AtomicU32,
@@ -130,6 +122,9 @@ struct HookContext {
 }
 
 static CONTEXT: OnceLock<HookContext> = OnceLock::new();
+// A Ctrl chord spans several SendInput calls. Never inject a replay between
+// Ctrl-down and Ctrl-up. The low-level callback never takes this lock.
+pub(crate) static INPUT_SEQUENCE: Mutex<()> = Mutex::new(());
 static MOUSE_HOOK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static LAST_EXTERNAL_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 static LAST_EXTERNAL_PROCESS_ID: AtomicU32 = AtomicU32::new(0);
@@ -145,6 +140,24 @@ pub fn start(
             state: Mutex::new(HookState::default()),
             config,
             command_sender,
+            clicks: start_click_worker(move |click| {
+                let sequence = INPUT_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cursor = POINT::default();
+                if unsafe { GetCursorPos(&mut cursor) } == 0 {
+                    return;
+                }
+                let target = target_window(cursor);
+                if !click.still_current(cursor, target as isize, process_id(target), Instant::now())
+                {
+                    return;
+                }
+                let result = replay_button(click.button);
+                drop(sequence);
+                if let Err(error) = result {
+                    crate::logging::error("重放鼠标按键", &error);
+                    crate::actions::post_toast(ui_hwnd, "重放鼠标按键失败");
+                }
+            })?,
             ui_hwnd: AtomicIsize::new(ui_hwnd),
             active_session: AtomicUsize::new(0),
             active_button: AtomicU32::new(0),
@@ -463,12 +476,8 @@ fn cancel_session(context: &HookContext, session_id: usize, reason: RecoveryReas
     let (sample_count, was_gesture) = candidate
         .map(|candidate| {
             (
-                candidate.points.len(),
-                candidate.active
-                    || attempted_gesture(
-                        candidate.max_distance_px,
-                        candidate.activation_distance_px,
-                    ),
+                candidate.session.points.len(),
+                candidate.session.was_gesture(),
             )
         })
         .unwrap_or((0, false));
@@ -505,13 +514,61 @@ fn recover_session(context: &HookContext) -> bool {
     reason.is_some_and(|reason| cancel_session(context, session_id, reason))
 }
 
-pub fn replay_button(button: TriggerButton) -> Result<()> {
+#[derive(Clone, Copy)]
+struct Click {
+    button: TriggerButton,
+    released: Instant,
+    position: POINT,
+    target: isize,
+    pid: u32,
+}
+
+impl Click {
+    // Never warp the pointer back or replay a stale click over a different app.
+    fn still_current(&self, cursor: POINT, target: isize, pid: u32, now: Instant) -> bool {
+        self.target != 0
+            && self.target == target
+            && self.pid != 0
+            && self.pid == pid
+            && now.saturating_duration_since(self.released) < std::time::Duration::from_millis(100)
+            && cursor.x.abs_diff(self.position.x) <= 4
+            && cursor.y.abs_diff(self.position.y) <= 4
+    }
+}
+
+fn process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    if !hwnd.is_null() {
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+    }
+    pid
+}
+
+// SendInput may re-enter the hook. Keep it off both the callback and the
+// serialized action/clipboard/SQLite path. No timers or polling while idle.
+fn start_click_worker(
+    mut replay: impl FnMut(Click) + Send + 'static,
+) -> std::io::Result<Sender<Click>> {
+    let (send, receive) = mpsc::channel();
+    thread::Builder::new()
+        .name("xmouse-clicks".into())
+        .spawn(move || {
+            for click in receive {
+                replay(click);
+            }
+        })?;
+    Ok(send)
+}
+
+fn replay_inputs(button: TriggerButton) -> [INPUT; 2] {
     let (down, up, mouse_data) = match button {
         TriggerButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
         TriggerButton::X1 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1_VALUE as u32),
         TriggerButton::X2 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2_VALUE as u32),
     };
-    let mut inputs = [
+    [
         INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -538,7 +595,11 @@ pub fn replay_button(button: TriggerButton) -> Result<()> {
                 },
             },
         },
-    ];
+    ]
+}
+
+fn replay_button(button: TriggerButton) -> Result<()> {
+    let mut inputs = replay_inputs(button);
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -549,6 +610,12 @@ pub fn replay_button(button: TriggerButton) -> Result<()> {
     if sent == inputs.len() as u32 {
         Ok(())
     } else {
+        if sent == 1 {
+            // Never duplicate an accepted down event. Only release it.
+            unsafe {
+                SendInput(1, &inputs[1], std::mem::size_of::<INPUT>() as i32);
+            }
+        }
         bail!("重放鼠标按键失败")
     }
 }
@@ -582,7 +649,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             state
                 .candidate
                 .as_ref()
-                .is_some_and(|candidate| event_button == Some(candidate.button))
+                .is_some_and(|candidate| event_button == Some(candidate.session.button))
         });
         if same_button {
             cancel_session(context, session_id, RecoveryReason::NewPress);
@@ -605,44 +672,18 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             cancel_session(context, session_id, RecoveryReason::InconsistentState);
             return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
         };
-        if event_button != Some(candidate.button) {
+        let Some(release) = event_button.and_then(|b| candidate.session.release(b)) else {
             state.candidate = Some(candidate);
             drop(state);
             return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
-        }
+        };
         context.active_session.store(0, Ordering::Release);
         context.cancel_requested.store(0, Ordering::Release);
         drop(state);
         stop_session_watchdog(context);
         post_simple(context, WM_APP_OVERLAY_END, candidate.session_id);
 
-        let committed = gesture_committed(
-            candidate.path_length,
-            candidate.max_distance_px,
-            candidate.activation_distance_px,
-            candidate.minimum_stroke_length_px,
-        );
-        if !committed {
-            let _ = context.command_sender.send(HookCommand::Replay {
-                button: candidate.button,
-                attempted_samples: attempted_gesture(
-                    candidate.max_distance_px,
-                    candidate.activation_distance_px,
-                )
-                .then_some(candidate.points.len()),
-            });
-        } else if candidate.active {
-            let _ = context
-                .command_sender
-                .send(HookCommand::Stroke(StrokeRequest {
-                    points: candidate.points,
-                    target_hwnd: candidate.target_hwnd,
-                }));
-        } else {
-            let _ = context.command_sender.send(HookCommand::Cancelled {
-                sample_count: candidate.points.len(),
-            });
-        }
+        dispatch_release(context, candidate, release, event.pt);
         return 1;
     }
 
@@ -661,44 +702,19 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             cancel_session(context, session_id, RecoveryReason::InconsistentState);
             return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
         };
-        let dx = event.pt.x - candidate.last.x;
-        let dy = event.pt.y - candidate.last.y;
-        let segment = ((dx * dx + dy * dy) as f32).sqrt();
-        let start_dx = event.pt.x - candidate.start.x;
-        let start_dy = event.pt.y - candidate.start.y;
-        let distance_from_start = ((start_dx * start_dx + start_dy * start_dy) as f32).sqrt();
-        candidate.max_distance_px = candidate.max_distance_px.max(distance_from_start);
-        if segment >= 1.5 {
-            candidate.path_length += segment;
-            candidate.last = UiPoint {
-                x: event.pt.x,
-                y: event.pt.y,
-            };
-            if candidate.points.len() < 2_048 {
-                candidate
-                    .points
-                    .push(GesturePoint::new(event.pt.x as f32, event.pt.y as f32));
-            }
-        }
-        let mut begin = None;
-        let mut point_update = None;
-        if !candidate.active
-            && candidate.started_at.elapsed().as_millis() >= candidate.activation_delay_ms as u128
-            && candidate.max_distance_px >= candidate.activation_distance_px
-        {
-            candidate.active = true;
-            candidate.last_overlay_post = Instant::now();
-            begin = Some((
+        let overlay = candidate.session.move_to(
+            GesturePoint::new(event.pt.x as f32, event.pt.y as f32),
+            Instant::now(),
+        );
+        let begin = (overlay == Overlay::Begin).then(|| {
+            (
                 candidate.session_id,
                 UiStrokeBegin {
-                    points: stroke_ui_points(&candidate.points),
+                    points: stroke_ui_points(&candidate.session.points),
                 },
-            ));
-        }
-        if candidate.active && candidate.last_overlay_post.elapsed().as_millis() >= 12 {
-            candidate.last_overlay_post = Instant::now();
-            point_update = Some(candidate.session_id);
-        }
+            )
+        });
+        let point_update = (overlay == Overlay::Extend).then_some(candidate.session_id);
         drop(state);
         if let Some((session_id, begin)) = begin {
             post_stroke_begin(context, session_id, begin);
@@ -741,6 +757,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if target.is_null() || is_system_shell_surface(target) || is_gesture_blocked(target, &guard) {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
+    let target_pid = process_id(target);
+    if target_pid == 0 {
+        return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
+    }
     let dpi = unsafe { GetDpiForWindow(target) }.max(96);
     let activation_distance_px = activation_distance_dip * dpi as f32 / 96.0;
     let minimum_stroke_length_px = minimum_stroke_length_dip * dpi as f32 / 96.0;
@@ -759,25 +779,18 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         .max(1);
     state.candidate = Some(Candidate {
         session_id,
-        button: trigger,
-        started_at: now,
-        start: UiPoint {
-            x: point.x,
-            y: point.y,
-        },
-        last: UiPoint {
-            x: point.x,
-            y: point.y,
-        },
-        points: vec![GesturePoint::new(point.x as f32, point.y as f32)],
-        path_length: 0.0,
-        max_distance_px: 0.0,
-        activation_distance_px,
-        minimum_stroke_length_px,
-        active: false,
-        activation_delay_ms,
+        session: Session::press(
+            trigger,
+            GesturePoint::new(point.x as f32, point.y as f32),
+            now,
+            Thresholds {
+                delay_ms: activation_delay_ms,
+                activation_px: activation_distance_px,
+                minimum_px: minimum_stroke_length_px,
+            },
+        ),
         target_hwnd: target as isize,
-        last_overlay_post: now,
+        target_pid,
         watchdog: SessionWatchdog::new(now),
     });
     context
@@ -789,6 +802,37 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     drop(state);
     start_session_watchdog(context);
     1
+}
+
+fn dispatch_release(
+    context: &HookContext,
+    candidate: Candidate,
+    release: Release,
+    position: POINT,
+) {
+    let sample_count = candidate.session.points.len();
+    let command = match release {
+        Release::Click { attempted } => {
+            let _ = context.clicks.send(Click {
+                button: candidate.session.button,
+                released: Instant::now(),
+                position,
+                target: candidate.target_hwnd,
+                pid: candidate.target_pid,
+            });
+            if !attempted {
+                return;
+            }
+            HookCommand::TooShort { sample_count }
+        }
+        Release::Stroke => HookCommand::Stroke(StrokeRequest {
+            points: candidate.session.points,
+            target_hwnd: candidate.target_hwnd,
+            target_pid: candidate.target_pid,
+        }),
+        Release::Cancelled => HookCommand::Cancelled { sample_count },
+    };
+    let _ = context.command_sender.send(command);
 }
 
 fn target_window(point: POINT) -> HWND {
@@ -976,19 +1020,6 @@ fn is_trigger_up(message: u32, event_button: Option<TriggerButton>) -> bool {
     matches!(message, WM_RBUTTONUP | WM_XBUTTONUP) && event_button.is_some()
 }
 
-fn gesture_committed(
-    path_length: f32,
-    max_distance: f32,
-    activation_distance: f32,
-    minimum_stroke_length: f32,
-) -> bool {
-    path_length >= minimum_stroke_length && max_distance >= activation_distance * 1.5
-}
-
-fn attempted_gesture(max_distance: f32, activation_distance: f32) -> bool {
-    max_distance >= activation_distance * 1.5
-}
-
 fn should_ignore_mouse_event(flags: u32, extra_info: usize) -> bool {
     flags & LLMHF_INJECTED != 0 || extra_info == INJECTED_EVENT_TOKEN
 }
@@ -997,14 +1028,14 @@ fn should_ignore_mouse_event(flags: u32, extra_info: usize) -> bool {
 mod tests {
     use super::{
         Candidate, GesturePoint, HookCommand, HookContext, HookState, INJECTED_EVENT_TOKEN, RECT,
-        UiPoint, WM_APP_OVERLAY_END, attempted_gesture, cancel_session, gesture_committed,
-        is_fullscreen_window, is_system_shell_class, note_release, recover_session,
-        rect_covers_monitor, should_ignore_mouse_event, start_session_watchdog,
-        stop_session_watchdog, stroke_ui_points,
+        UiPoint, WM_APP_OVERLAY_END, cancel_session, is_fullscreen_window, is_system_shell_class,
+        note_release, recover_session, rect_covers_monitor, should_ignore_mouse_event,
+        start_session_watchdog, stop_session_watchdog, stroke_ui_points,
     };
     use crate::{
         config::{AppConfig, TriggerButton},
         gesture_lifecycle::{RecoveryReason, SessionWatchdog},
+        gesture_session::{Session, Thresholds, attempted_gesture, gesture_committed},
     };
     use std::{
         ptr,
@@ -1020,6 +1051,112 @@ mod tests {
         CreateWindowExW, DestroyWindow, HWND_MESSAGE, LLMHF_INJECTED, MSG, PM_REMOVE, PeekMessageW,
         WM_TIMER, WS_CAPTION,
     };
+
+    #[test]
+    fn replay_is_one_tagged_down_up_pair_without_pointer_motion() {
+        use super::{
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+        };
+        for (button, down, up, data) in [
+            (
+                TriggerButton::Right,
+                MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP,
+                0,
+            ),
+            (TriggerButton::X1, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+            (TriggerButton::X2, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+        ] {
+            let inputs = super::replay_inputs(button);
+            for (input, flags) in inputs.into_iter().zip([down, up]) {
+                let mouse = unsafe { input.Anonymous.mi };
+                assert_eq!((mouse.dwFlags, mouse.mouseData), (flags, data));
+                assert!(should_ignore_mouse_event(0, mouse.dwExtraInfo));
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_bypass_a_blocked_action_worker_in_release_order() {
+        let (mut context, actions) = test_context(42);
+        let (done, results) = mpsc::channel();
+        context.clicks = super::start_click_worker(move |click| {
+            done.send((click.button, click.released.elapsed())).unwrap();
+        })
+        .unwrap();
+        // Simulate a search holding the action worker. A marker on the old queue
+        // cannot arrive until the simulated search returns.
+        let (ready, started) = mpsc::channel();
+        let slow = thread::spawn(move || {
+            ready.send(()).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            actions.recv_timeout(Duration::from_secs(2)).unwrap()
+        });
+        started.recv().unwrap();
+        let before = Instant::now();
+        let order = [
+            TriggerButton::Right,
+            TriggerButton::X1,
+            TriggerButton::X2,
+            TriggerButton::Right,
+        ];
+        for button in order {
+            let (source, _) = test_context(43);
+            let mut c = source.state.into_inner().unwrap().candidate.unwrap();
+            c.session = Session::press(
+                button,
+                GesturePoint::new(10., 10.),
+                Instant::now(),
+                Thresholds {
+                    delay_ms: 180,
+                    activation_px: 12.,
+                    minimum_px: 28.,
+                },
+            );
+            let release = c.session.release(button).unwrap();
+            super::dispatch_release(&context, c, release, super::POINT { x: 10, y: 10 });
+        }
+        context
+            .command_sender
+            .send(HookCommand::Cancelled { sample_count: 99 })
+            .unwrap();
+        let mut peak = Duration::ZERO;
+        for expected in order {
+            let (button, elapsed) = results.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(button, expected);
+            peak = peak.max(elapsed);
+        }
+        assert!(matches!(
+            slow.join().unwrap(),
+            HookCommand::Cancelled { sample_count: 99 }
+        ));
+        assert!(results.try_recv().is_err());
+        eprintln!(
+            "simulated action queue {:?}, isolated click peak {:?}",
+            before.elapsed(),
+            peak
+        );
+        assert!(peak < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn stale_or_moved_click_never_follows_the_cursor_to_another_target() {
+        let now = Instant::now();
+        let position = super::POINT { x: -40, y: 33 };
+        let click = super::Click {
+            button: TriggerButton::Right,
+            released: now,
+            position,
+            target: 7,
+            pid: 8,
+        };
+        assert!(click.still_current(position, 7, 8, now));
+        assert!(!click.still_current(position, 7, 8, now + Duration::from_millis(101)));
+        assert!(!click.still_current(super::POINT { x: 55, y: 33 }, 7, 8, now));
+        assert!(!click.still_current(position, 9, 8, now));
+        assert!(!click.still_current(position, 7, 9, now));
+        assert!(!click.still_current(position, 0, 0, now));
+    }
 
     #[test]
     fn native_watchdog_recovers_a_missing_release_and_stops_its_timer() {
@@ -1104,27 +1241,28 @@ mod tests {
             state: Mutex::new(HookState {
                 candidate: Some(Candidate {
                     session_id,
-                    button: TriggerButton::Right,
-                    started_at: now,
-                    start: UiPoint { x: 10, y: 10 },
-                    last: UiPoint { x: 110, y: 10 },
-                    points: vec![
-                        GesturePoint::new(10.0, 10.0),
-                        GesturePoint::new(110.0, 10.0),
-                    ],
-                    path_length: 100.0,
-                    max_distance_px: 100.0,
-                    activation_distance_px: 12.0,
-                    minimum_stroke_length_px: 28.0,
-                    active: true,
-                    activation_delay_ms: 180,
-                    target_hwnd: 0,
-                    last_overlay_post: now,
+                    session: {
+                        let mut session = Session::press(
+                            TriggerButton::Right,
+                            GesturePoint::new(10., 10.),
+                            now,
+                            Thresholds {
+                                delay_ms: 0,
+                                activation_px: 12.,
+                                minimum_px: 28.,
+                            },
+                        );
+                        session.move_to(GesturePoint::new(110., 10.), now);
+                        session
+                    },
+                    target_hwnd: 123,
+                    target_pid: 456,
                     watchdog: SessionWatchdog::new(now),
                 }),
             }),
             config: Arc::new(RwLock::new(AppConfig::default())),
             command_sender: sender,
+            clicks: mpsc::channel().0,
             ui_hwnd: AtomicIsize::new(0),
             active_session: AtomicUsize::new(session_id),
             active_button: AtomicU32::new(1),

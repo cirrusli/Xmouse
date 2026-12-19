@@ -20,6 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check documentation and release notes
+        shell: pwsh
+        run: ./scripts/verify-docs.ps1
+
       - name: Configure MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:

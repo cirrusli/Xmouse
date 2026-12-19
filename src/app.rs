@@ -6,6 +6,7 @@ use crate::{
     config::{self, AppConfig, GestureGuardConfig, TriggerButton},
     gesture::{GestureId, GestureMatch, Point as GesturePoint, Recognizer, UserGestureTemplate},
     gesture_lifecycle::{SessionWatchdog, WATCHDOG_INTERVAL_MS, accepts_overlay_event},
+    history_loader::{HistoryLoader, Update as HistoryUpdate},
     hook::{
         self, HookCommand, UiPoint, UiStrokeBegin, WM_APP_CAPTURE_DONE, WM_APP_OVERLAY_BEGIN,
         WM_APP_OVERLAY_END, WM_APP_OVERLAY_POINT, WM_APP_SHOW_HISTORY, WM_APP_STATS_UPDATED,
@@ -131,6 +132,7 @@ const TRAY_RETRY_TIMER_ID: usize = 3;
 const OVERLAY_WATCHDOG_TIMER_ID: usize = 4;
 const TRAY_RETRY_LIMIT: u8 = 60;
 const TRAY_RETRY_DELAY_MS: u32 = 1_000;
+const WM_APP_HISTORY_ROWS: u32 = 0x800B;
 const WM_APP_HISTORY_PREVIEW_READY: u32 = 0x8008;
 static APP_STATE: AtomicPtr<AppState> = AtomicPtr::new(ptr::null_mut());
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -170,7 +172,7 @@ struct AppState {
     stats: GestureStats,
     stats_period: StatsPeriod,
     stats_snapshot: StatsSnapshot,
-    capture_sender: Sender<()>,
+    capture_sender: mpsc::SyncSender<()>,
     controls: Controls,
     overlay_points: Vec<UiPoint>,
     overlay_session_id: usize,
@@ -182,6 +184,7 @@ struct AppState {
     gesture_training_points: Vec<GesturePoint>,
     gesture_training_drawing: bool,
     toast_text: String,
+    history_loader: Option<HistoryLoader>,
     history_items: Vec<HistoryView>,
     history_kind_filter: Option<ClipKind>,
     history_source_filter: Option<String>,
@@ -250,7 +253,7 @@ pub fn run() -> Result<()> {
     }
     let storage = Storage::open(root, config.clone())?;
     let clipboard = ClipboardService::new(storage.clone(), config.clone());
-    let (capture_sender, capture_receiver) = mpsc::channel();
+    let (capture_sender, capture_receiver) = mpsc::sync_channel(1);
     let (preview_sender, preview_receiver) = mpsc::channel();
 
     let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
@@ -313,6 +316,7 @@ pub fn run() -> Result<()> {
         gesture_training_points: Vec::with_capacity(512),
         gesture_training_drawing: false,
         toast_text: String::new(),
+        history_loader: None,
         history_items: Vec::new(),
         history_kind_filter: None,
         history_source_filter: None,
@@ -401,6 +405,17 @@ pub fn run() -> Result<()> {
     }
 
     let preview_ui_hwnd = main_hwnd as isize;
+    let loader = HistoryLoader::start(storage.clone(), move || unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+            preview_ui_hwnd as HWND,
+            WM_APP_HISTORY_ROWS,
+            0,
+            0,
+        );
+    })?;
+    unsafe {
+        (*state_pointer).history_loader = Some(loader);
+    }
     thread::Builder::new()
         .name("xmouse-preview".to_owned())
         .spawn(move || {
@@ -449,10 +464,16 @@ pub fn run() -> Result<()> {
     thread::Builder::new()
         .name("xmouse-clipboard".to_owned())
         .spawn(move || {
+            let mut last_sequence = 0;
             while capture_receiver.recv().is_ok() {
-                if let Err(error) = clipboard.capture_current() {
-                    logging::error("记录剪贴板", &error);
-                    post_toast(capture_ui_hwnd, &format!("剪贴板记录失败：{error:#}"));
+                match clipboard.capture_current(&mut last_sequence) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        logging::error("记录剪贴板", &error);
+                        post_toast(capture_ui_hwnd, &format!("剪贴板记录失败：{error:#}"));
+                        continue;
+                    }
                 }
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -981,16 +1002,28 @@ unsafe extern "system" fn main_proc(
         }
         WM_CLIPBOARDUPDATE => {
             if let Some(state) = state_mut()
-                && !state.clipboard.consume_ignored_update()
                 && !state.clipboard.is_capture_suspended()
             {
-                let _ = state.capture_sender.send(());
+                let _ = state.capture_sender.try_send(());
             }
             0
         }
         WM_APP_CAPTURE_DONE => {
-            if let Some(state) = state_mut() {
+            if let Some(state) = state_mut()
+                && (unsafe { IsWindowVisible(state.history_hwnd) } != 0
+                    || (state.active_settings_page == SettingsPage::History
+                        && unsafe { IsWindowVisible(state.main_hwnd) } != 0))
+            {
                 refresh_history_usage(state);
+            }
+            0
+        }
+        WM_APP_HISTORY_ROWS => {
+            if let Some(state) = state_mut() {
+                while let Some(update) = state.history_loader.as_ref().and_then(HistoryLoader::next)
+                {
+                    apply_history_update(state, update);
+                }
             }
             0
         }
@@ -1005,6 +1038,9 @@ unsafe extern "system" fn main_proc(
         }
         WM_SHOWWINDOW if wparam != 0 => {
             if let Some(state) = state_mut() {
+                if state.active_settings_page == SettingsPage::History {
+                    refresh_history_usage(state);
+                }
                 if state.active_settings_page == SettingsPage::Statistics {
                     set_stats_period(state, state.stats_period);
                 }
@@ -1791,6 +1827,9 @@ fn show_settings_page(state: &mut AppState, page: SettingsPage) {
             KillTimer(state.main_hwnd, RESOURCE_TIMER_ID);
         }
     }
+    if page == SettingsPage::History {
+        refresh_history_usage(state);
+    }
     if page == SettingsPage::Applications {
         refresh_application_guard_ui(state);
     }
@@ -1850,9 +1889,9 @@ fn set_stats_period(state: &mut AppState, period: StatsPeriod) {
     for (control, label, count) in [
         (state.controls.stats_recognized, "已识别", recognized),
         (
-            state.controls.stats_success,
-            "调用成功",
-            state.stats_snapshot.successes,
+            state.controls.stats_submitted,
+            "已提交",
+            state.stats_snapshot.submitted,
         ),
         (state.controls.stats_incomplete, "未完成绘制", incomplete),
     ] {
@@ -1862,8 +1901,10 @@ fn set_stats_period(state: &mut AppState, period: StatsPeriod) {
     set_control_text(
         state.controls.stats_details,
         &format!(
-            "绘制 {} · 失败 {} · 禁用 {}",
+            "绘制 {} · 已确认 {} · 未确认 {} · 失败 {} · 禁用 {}",
             state.stats_snapshot.attempts,
+            state.stats_snapshot.confirmed,
+            state.stats_snapshot.unknown,
             state.stats_snapshot.failures,
             state.stats_snapshot.disabled
         ),
@@ -2617,7 +2658,6 @@ fn refresh_resource_usage(state: &mut AppState) {
             state.usage.working_set_bytes as f64 / 1_048_576.0
         ),
     );
-    set_control_text(state.controls.resource_gpu, "0%");
     set_control_text(
         state.controls.resource_details,
         &format!(
@@ -2731,8 +2771,13 @@ fn read_config_from_controls(state: &AppState) -> Result<AppConfig> {
 fn show_history(state: &mut AppState, origin: isize) {
     state.history_origin = origin;
     clear_history_hover(state);
-    set_control_text(state.history_search, "");
-    rebuild_history(state, "");
+    if window_text(state.history_search).is_empty() {
+        rebuild_history(state, "");
+    } else {
+        // WM_SETTEXT on a single-line EDIT sends EN_CHANGE synchronously.
+        set_control_text(state.history_search, "");
+    }
+    refresh_history_usage(state);
     let mut cursor = POINT::default();
     unsafe {
         GetCursorPos(&mut cursor);
@@ -2783,6 +2828,7 @@ fn hide_history(state: &mut AppState) {
 
 fn dismiss_history(state: &mut AppState) {
     clear_history_hover(state);
+    reset_history_rows(state);
     unsafe {
         ShowWindow(state.history_hwnd, SW_HIDE);
     }
@@ -2804,19 +2850,43 @@ fn rebuild_history(state: &mut AppState, query: &str) {
 
 fn rebuild_history_with_selection(state: &mut AppState, query: &str, selected_id: Option<i64>) {
     clear_history_hover(state);
-    match state.storage.list_filtered(
-        query,
-        state.history_kind_filter,
-        state.history_source_filter.as_deref(),
-    ) {
-        Ok(items) => {
-            state.history_items = items
-                .into_iter()
-                .map(|item| HistoryView::new(item, query))
-                .collect();
-            unsafe {
-                SendMessageW(state.history_list, LB_RESETCONTENT, 0, 0);
+    reset_history_rows(state);
+    if let Some(loader) = &state.history_loader {
+        loader.search(
+            query,
+            state.history_kind_filter,
+            state.history_source_filter.clone(),
+            selected_id,
+        );
+    }
+}
+
+fn reset_history_rows(state: &mut AppState) {
+    if let Some(loader) = &state.history_loader {
+        loader.invalidate();
+    }
+    state.history_items.clear();
+    unsafe {
+        SendMessageW(state.history_list, LB_RESETCONTENT, 0, 0);
+    }
+    refresh_pin_button(state);
+}
+
+fn apply_history_update(state: &mut AppState, update: HistoryUpdate) {
+    match update {
+        HistoryUpdate::Usage(stats) => show_history_usage(state, stats),
+        HistoryUpdate::Thumbnail { index, id, image } => {
+            if let Some(view) = state.history_items.get_mut(index)
+                && view.item.id == id
+            {
+                view.thumbnail = image;
+                unsafe {
+                    InvalidateRect(state.history_list, ptr::null(), 0);
+                }
             }
+        }
+        HistoryUpdate::Rows(Ok(items), selected_id) => {
+            state.history_items = items;
             for view in &state.history_items {
                 let text = wide(&view.item.display_text());
                 unsafe {
@@ -2837,9 +2907,8 @@ fn rebuild_history_with_selection(state: &mut AppState, query: &str, selected_id
                 }
             }
             refresh_pin_button(state);
-            refresh_history_usage(state);
         }
-        Err(error) => post_toast(
+        HistoryUpdate::Rows(Err(error), _) => post_toast(
             state.main_hwnd as isize,
             &format!("读取历史失败：{error:#}"),
         ),
@@ -3128,7 +3197,7 @@ fn copy_selected_history(state: &mut AppState) {
             if auto_paste && let Some(target) = history_paste_target(state) {
                 dismiss_history(state);
                 match paste_into_target(target) {
-                    Ok(()) => post_toast(state.main_hwnd as isize, "已粘贴历史内容"),
+                    Ok(()) => post_toast(state.main_hwnd as isize, "已复制并发送 Ctrl+V"),
                     Err(error) => post_toast(
                         state.main_hwnd as isize,
                         &format!("内容已复制，自动粘贴失败：{error:#}"),
@@ -3167,6 +3236,7 @@ fn toggle_selected_history_pin(state: &mut AppState) {
         Ok(()) => {
             let query = window_text(state.history_search);
             rebuild_history_with_selection(state, &query, Some(id));
+            refresh_history_usage(state);
             post_toast(
                 state.main_hwnd as isize,
                 if pinned {
@@ -3190,15 +3260,10 @@ fn refresh_pin_button(state: &AppState) {
         .is_some_and(|view| view.item.pinned);
     set_control_text(state.history_pin, if pinned { "取消置顶" } else { "置顶" });
     let has_selection = selected.is_some();
-    let has_items = state
-        .storage
-        .stats()
-        .is_ok_and(|stats| stats.item_count > 0);
     unsafe {
         EnableWindow(state.history_pin, has_selection as i32);
         EnableWindow(state.history_copy, has_selection as i32);
         EnableWindow(state.history_delete, has_selection as i32);
-        EnableWindow(state.history_clear, has_items as i32);
         InvalidateRect(state.history_pin, ptr::null(), 1);
     }
 }
@@ -3221,6 +3286,7 @@ fn delete_selected_history(state: &mut AppState) {
         }
         return;
     }
+    let id = item.id;
     let text = wide("确定删除这条剪贴板记录吗？");
     let title = wide("Xmouse");
     if unsafe {
@@ -3234,11 +3300,11 @@ fn delete_selected_history(state: &mut AppState) {
     {
         return;
     }
-    let id = item.id;
     match state.storage.remove(id) {
         Ok(()) => {
             let query = window_text(state.history_search);
             rebuild_history(state, &query);
+            refresh_history_usage(state);
         }
         Err(error) => post_toast(
             state.main_hwnd as isize,
@@ -3281,11 +3347,7 @@ fn confirm_clear_history(state: &mut AppState) {
     if answer == IDYES {
         match state.storage.clear() {
             Ok(()) => {
-                state.history_items.clear();
-                unsafe {
-                    SendMessageW(state.history_list, LB_RESETCONTENT, 0, 0);
-                }
-                refresh_pin_button(state);
+                reset_history_rows(state);
                 refresh_history_usage(state);
                 post_toast(state.main_hwnd as isize, "剪贴板历史已清空");
             }
@@ -3303,9 +3365,17 @@ fn history_dialog_owner(state: &AppState) -> HWND {
 }
 
 fn refresh_history_usage(state: &AppState) {
-    let Ok(stats) = state.storage.stats() else {
-        return;
-    };
+    if let Some(loader) = &state.history_loader {
+        loader.usage();
+    }
+}
+
+fn show_history_usage(state: &AppState, stats: crate::storage::StorageStats) {
+    if !state.history_clear.is_null() {
+        unsafe {
+            EnableWindow(state.history_clear, (stats.item_count > 0) as i32);
+        }
+    }
     let bytes = if stats.disk_bytes > 0 {
         stats.disk_bytes
     } else {
@@ -3589,9 +3659,17 @@ fn draw_history_item(draw: &DRAWITEMSTRUCT) {
     let Some(state) = state_mut() else {
         return;
     };
-    let Some(view) = state.history_items.get(draw.itemID as usize) else {
+    let index = draw.itemID as usize;
+    let Some(view) = state.history_items.get_mut(index) else {
         return;
     };
+    if view.item.kind == ClipKind::Image
+        && !view.thumbnail_requested
+        && let Some(loader) = &state.history_loader
+    {
+        view.thumbnail_requested = true;
+        loader.thumbnail(index, view.item.id);
+    }
     draw_history_row(draw, view, palette(state.dark_mode), state.font_body);
 }
 

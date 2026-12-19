@@ -6,6 +6,7 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $cargoText = Get-Content -LiteralPath (Join-Path $projectRoot 'Cargo.toml') -Raw
 $version = [regex]::Match($cargoText, '(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
 if (-not $version) { throw 'Version was not found in Cargo.toml' }
+& (Join-Path $PSScriptRoot 'verify-docs.ps1')
 $executable = Join-Path $projectRoot 'target/release/xmouse.exe'
 & (Join-Path $PSScriptRoot 'verify-portable.ps1') -Executable $executable
 
@@ -19,20 +20,22 @@ try {
     New-Item -ItemType Directory -Path $portable -Force | Out-Null
     Copy-Item -LiteralPath $executable -Destination (Join-Path $portable 'Xmouse.exe')
     $documents = @{
-        'README.md' = 'PROJECT-README.md'
         'LICENSE' = 'LICENSE'
         'THIRD-PARTY-NOTICES.md' = 'THIRD-PARTY-NOTICES.md'
         'CHANGELOG.md' = 'CHANGELOG.md'
         'config.example.json' = 'config.example.json'
-        "docs/RELEASE-NOTES-$version.md" = 'RELEASE-NOTES.md'
-        'docs/ARCHITECTURE.md' = 'ARCHITECTURE.md'
-        'docs/REGRESSION-TEST-PLAN.md' = 'REGRESSION-TEST-PLAN.md'
-        'docs/CURRENT-STATE-AND-ROADMAP.md' = 'CURRENT-STATE-AND-ROADMAP.md'
-        'docs/TECHNICAL-REVIEW-2026-10-31.md' = 'TECHNICAL-REVIEW.md'
+        "docs/releases/RELEASE-NOTES-$version.md" = 'RELEASE-NOTES.md'
     }
     foreach ($entry in $documents.GetEnumerator()) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $entry.Key) -Destination (Join-Path $portable $entry.Value)
     }
+    # The portable ZIP does not contain the source tree. Link to the exact source snapshot.
+    $commit = git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the packaged commit.' }
+    $readme = Get-Content -LiteralPath (Join-Path $projectRoot 'README.md') -Raw -Encoding utf8
+    $readme = $readme -replace '\]\((?=docs/[^)]+/\))', "](https://github.com/cirrusli/Xmouse/tree/$commit/"
+    $readme = $readme -replace '\]\((?=docs/|TODO\.md\))', "](https://github.com/cirrusli/Xmouse/blob/$commit/"
+    Set-Content -LiteralPath (Join-Path $portable 'PROJECT-README.md') -Value $readme -Encoding utf8 -NoNewline
     $zip = Join-Path $staging "Xmouse-$version-windows-x64.zip"
     Compress-Archive -LiteralPath $portable -DestinationPath $zip
     $source = Join-Path $staging "Xmouse-$version-source.zip"

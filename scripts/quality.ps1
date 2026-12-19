@@ -42,6 +42,7 @@ $env:PATH = ($localPaths + $env:PATH) -join ';'
 
 Push-Location $projectRoot
 try {
+    & (Join-Path $PSScriptRoot 'verify-docs.ps1')
     & (Join-Path $PSScriptRoot 'verify-test-baseline.ps1')
 
     & $cargo fmt --all -- --check

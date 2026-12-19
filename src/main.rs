@@ -8,6 +8,8 @@ mod clipboard;
 mod config;
 mod gesture;
 mod gesture_lifecycle;
+mod gesture_session;
+mod history_loader;
 mod hook;
 mod logging;
 mod raw_mouse;

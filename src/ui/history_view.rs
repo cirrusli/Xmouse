@@ -3,12 +3,12 @@ use super::{
     theme::{ACCENT_COLOR, Palette},
 };
 use crate::storage::ClipItem;
-use std::{ffi::c_void, mem};
+use std::{ffi::c_void, mem, sync::Arc};
 use windows_sys::Win32::{
     Foundation::{RECT, SIZE},
     Graphics::Gdi::{
         BITMAPINFO, BITMAPINFOHEADER, CreateSolidBrush, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
-        DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect,
+        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect,
         GetTextExtentPoint32W, HFONT, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
         StretchDIBits, TRANSPARENT,
     },
@@ -23,17 +23,18 @@ pub struct Thumbnail {
 
 pub struct HistoryView {
     pub item: ClipItem,
-    thumbnail: Option<Thumbnail>,
-    search_query: String,
+    pub thumbnail: Option<Thumbnail>,
+    pub thumbnail_requested: bool,
+    search_query: Arc<str>,
 }
 
 impl HistoryView {
-    pub fn new(item: ClipItem, search_query: &str) -> Self {
-        let thumbnail = item.thumbnail_png.as_deref().and_then(decode_thumbnail);
+    pub fn new(item: ClipItem, search_query: Arc<str>) -> Self {
         Self {
             item,
-            thumbnail,
-            search_query: search_query.trim().to_owned(),
+            thumbnail: None,
+            thumbnail_requested: false,
+            search_query,
         }
     }
 }
@@ -87,10 +88,10 @@ pub fn draw_history_item(draw: &DRAWITEMSTRUCT, view: &HistoryView, colors: Pale
         unsafe {
             StretchDIBits(
                 draw.hDC,
-                image_left,
-                draw.rcItem.top + 8,
-                48,
-                48,
+                image_left + (48 - thumbnail.width) / 2,
+                draw.rcItem.top + 8 + (48 - thumbnail.height) / 2,
+                thumbnail.width,
+                thumbnail.height,
                 0,
                 0,
                 thumbnail.width,
@@ -101,6 +102,8 @@ pub fn draw_history_item(draw: &DRAWITEMSTRUCT, view: &HistoryView, colors: Pale
                 SRCCOPY,
             );
         }
+        draw.rcItem.left + 68
+    } else if view.item.kind == crate::storage::ClipKind::Image {
         draw.rcItem.left + 68
     } else {
         draw.rcItem.left + 14
@@ -128,7 +131,7 @@ pub fn draw_history_item(draw: &DRAWITEMSTRUCT, view: &HistoryView, colors: Pale
             text.as_ptr(),
             -1,
             &mut first_line,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
     }
     if view.item.pinned {
@@ -191,7 +194,7 @@ pub fn draw_history_item(draw: &DRAWITEMSTRUCT, view: &HistoryView, colors: Pale
             source.as_ptr(),
             -1,
             &mut second_line,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
         SelectObject(draw.hDC, previous_font);
     }
@@ -227,17 +230,10 @@ fn draw_search_highlight(hdc: *mut c_void, line: &RECT, text: &str, query: &str,
 }
 
 fn case_insensitive_match(text: &str, query: &str) -> Option<(usize, usize)> {
-    if query.is_empty() {
-        return None;
-    }
-    let folded_text = text.to_lowercase();
-    let folded_query = query.to_lowercase();
-    let start = folded_text.find(&folded_query)?;
-    let end = start + folded_query.len();
-    (text.is_char_boundary(start) && text.is_char_boundary(end)).then_some((start, end))
+    crate::storage::find_folded(text, &query.to_lowercase())
 }
 
-fn decode_thumbnail(png: &[u8]) -> Option<Thumbnail> {
+pub fn decode_thumbnail(png: &[u8]) -> Option<Thumbnail> {
     let image = image::load_from_memory(png)
         .ok()?
         .thumbnail(48, 48)
@@ -277,6 +273,19 @@ fn wide(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::case_insensitive_match;
+
+    #[test]
+    fn highlight_uses_original_offsets_after_unicode_lowercasing() {
+        for (text, query, expected) in [
+            ("K123abc", "ABC", "abc"),
+            ("İ🖱中文", "中文", "中文"),
+            ("İstanbul", "i", "İ"),
+            ("R&D K", "k", "K"),
+        ] {
+            let (start, end) = case_insensitive_match(text, query).unwrap();
+            assert_eq!(&text[start..end], expected);
+        }
+    }
 
     #[test]
     fn search_highlight_matches_ascii_case_and_chinese() {

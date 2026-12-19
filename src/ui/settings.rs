@@ -95,14 +95,13 @@ pub struct Controls {
     pub resource_cpu: HWND,
     pub resource_private: HWND,
     pub resource_working_set: HWND,
-    pub resource_gpu: HWND,
     pub resource_details: HWND,
     pub stats_day: HWND,
     pub stats_month: HWND,
     pub stats_year: HWND,
     pub stats_list: HWND,
     pub stats_recognized: HWND,
-    pub stats_success: HWND,
+    pub stats_submitted: HWND,
     pub stats_incomplete: HWND,
     pub stats_details: HWND,
     pub gesture: gesture_settings::Controls,
@@ -147,14 +146,13 @@ impl Default for Controls {
             resource_cpu: ptr::null_mut(),
             resource_private: ptr::null_mut(),
             resource_working_set: ptr::null_mut(),
-            resource_gpu: ptr::null_mut(),
             resource_details: ptr::null_mut(),
             stats_day: ptr::null_mut(),
             stats_month: ptr::null_mut(),
             stats_year: ptr::null_mut(),
             stats_list: ptr::null_mut(),
             stats_recognized: ptr::null_mut(),
-            stats_success: ptr::null_mut(),
+            stats_submitted: ptr::null_mut(),
             stats_incomplete: ptr::null_mut(),
             stats_details: ptr::null_mut(),
             gesture: gesture_settings::Controls::default(),
@@ -569,22 +567,22 @@ pub fn create_controls(hwnd: HWND, fonts: Fonts) -> Controls {
     );
     statistics_page.push(controls.stats_year);
 
-    for (title, x) in [("已识别", 238), ("调用成功", 446), ("未完成绘制", 650)] {
+    for (title, x) in [("已识别", 238), ("已提交", 446), ("未完成绘制", 650)] {
         statistics_page.push(builder.label(title, x, 194, 190, 24));
     }
     controls.stats_recognized = builder.label("0", 238, 221, 170, 40);
-    controls.stats_success = builder.label("0", 446, 221, 170, 40);
+    controls.stats_submitted = builder.label("0", 446, 221, 170, 40);
     controls.stats_incomplete = builder.label("0", 650, 221, 170, 40);
     for control in [
         controls.stats_recognized,
-        controls.stats_success,
+        controls.stats_submitted,
         controls.stats_incomplete,
     ] {
         set_control_font(control, fonts.title);
         statistics_page.push(control);
     }
-    statistics_page.push(builder.label("使用频率排行", 238, 310, 260, 28));
-    controls.stats_details = builder.label("", 554, 311, 275, 28);
+    statistics_page.push(builder.label("使用频率排行", 238, 310, 120, 28));
+    controls.stats_details = builder.label("", 365, 311, 470, 28);
     statistics_page.push(controls.stats_details);
     controls.stats_list = builder.control(
         "LISTBOX",
@@ -621,9 +619,9 @@ pub fn create_controls(hwnd: HWND, fonts: Fonts) -> Controls {
 
     let gpu_title = builder.label("GPU", 554, 124, 120, 24);
     resources_page.push(gpu_title);
-    controls.resource_gpu = builder.label("0%", 554, 154, 250, 44);
-    set_control_font(controls.resource_gpu, fonts.title);
-    resources_page.push(controls.resource_gpu);
+    let gpu_status = builder.label("未采集", 554, 154, 250, 44);
+    set_control_font(gpu_status, fonts.title);
+    resources_page.push(gpu_status);
     resources_page.push(builder.label("GDI 软件绘制", 554, 202, 220, 22));
 
     let private_title = builder.label("私有内存", 232, 286, 160, 24);

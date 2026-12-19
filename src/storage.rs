@@ -82,7 +82,6 @@ pub struct ClipItem {
     pub kind: ClipKind,
     pub pinned: bool,
     pub text: Option<String>,
-    pub thumbnail_png: Option<Vec<u8>>,
     pub source_exe: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -269,12 +268,11 @@ impl Storage {
     }
 
     pub fn store(&self, payload: ClipPayload, source_exe: &str) -> Result<()> {
-        let config = self.config.read().expect("config poisoned").clone();
-        if !config.history.capture {
+        let history = self.config.read().expect("config poisoned").history.clone();
+        if !history.capture {
             return Ok(());
         }
-        if config
-            .history
+        if history
             .excluded_processes
             .iter()
             .any(|item| item.eq_ignore_ascii_case(source_exe))
@@ -288,19 +286,16 @@ impl Storage {
                     return Ok(());
                 }
                 let bytes = text.as_bytes();
-                if bytes.len() > config.history.max_text_bytes {
-                    bail!("文本超过 {} 字节，已跳过", config.history.max_text_bytes);
+                if bytes.len() > history.max_text_bytes {
+                    bail!("文本超过 {} 字节，已跳过", history.max_text_bytes);
                 }
-                self.store_text(&text, source_exe, config.history.encrypt_content)?;
+                self.store_text(&text, source_exe, history.encrypt_content)?;
             }
             ClipPayload::ImagePng(png) => {
-                if png.len() as u64 > config.history.max_image_stored_mib * 1024 * 1024 {
-                    bail!(
-                        "图片超过 {} MiB，已跳过",
-                        config.history.max_image_stored_mib
-                    );
+                if png.len() as u64 > history.max_image_stored_mib * 1024 * 1024 {
+                    bail!("图片超过 {} MiB，已跳过", history.max_image_stored_mib);
                 }
-                self.store_image(&png, source_exe, config.history.encrypt_content)?;
+                self.store_image(&png, source_exe, history.encrypt_content)?;
             }
         }
         self.evict_if_needed()
@@ -426,41 +421,51 @@ impl Storage {
         self.list_filtered(query, None, None)
     }
 
+    #[cfg(test)]
     pub fn list_filtered(
         &self,
         query: &str,
         kind_filter: Option<ClipKind>,
         source_filter: Option<&str>,
     ) -> Result<Vec<ClipItem>> {
+        self.query_history(query, kind_filter, source_filter, || false)
+    }
+
+    pub fn query_history(
+        &self,
+        query: &str,
+        kind_filter: Option<ClipKind>,
+        source_filter: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<ClipItem>> {
         let connection = self.connect()?;
         let mut statement = connection.prepare(
             "
             SELECT
-                id, kind, protected_text, protected_thumbnail, source_exe,
+                id, kind, protected_text, pinned, source_exe,
                 width, height, byte_size, last_used_at, content_encoding,
-                plain_text, pinned
+                plain_text
             FROM clips
+            WHERE (?1 IS NULL OR kind = ?1)
+              AND (?2 IS NULL OR source_exe = ?2 COLLATE NOCASE)
             ORDER BY pinned DESC, pinned_at DESC, last_used_at DESC, id DESC
             ",
         )?;
-        let mut rows = statement.query([])?;
+        let mut rows =
+            statement.query(params![kind_filter.map(ClipKind::as_str), source_filter])?;
         let query = query.trim().to_lowercase();
         let mut items = Vec::new();
 
         while let Some(row) = rows.next()? {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
             let kind_text: String = row.get(1)?;
             let Some(kind) = ClipKind::parse(&kind_text) else {
                 continue;
             };
-            if kind_filter.is_some_and(|filter| filter != kind) {
-                continue;
-            }
             let source_exe: String = row.get(4)?;
-            if source_filter.is_some_and(|filter| !source_exe.eq_ignore_ascii_case(filter)) {
-                continue;
-            }
             let protected_text: Option<Vec<u8>> = row.get(2)?;
-            let protected_thumbnail: Option<Vec<u8>> = row.get(3)?;
             let encoding_text: String = row.get(9)?;
             let encoding = ContentEncoding::parse(&encoding_text)?;
             let text = match encoding {
@@ -482,29 +487,43 @@ impl Storage {
                     .transpose()
                     .context("剪贴板文本不是 UTF-8")?,
             };
-            let item = ClipItem {
+            let mut item = ClipItem {
                 id: row.get(0)?,
                 kind,
-                pinned: row.get::<_, i64>(11)? != 0,
+                pinned: row.get::<_, i64>(3)? != 0,
                 text,
-                thumbnail_png: protected_thumbnail
-                    .as_deref()
-                    .map(|content| decode_content(content, encoding))
-                    .transpose()?,
                 source_exe,
                 width: row.get(5)?,
                 height: row.get(6)?,
                 byte_size: row.get::<_, i64>(7)?.max(0) as u64,
                 last_used_at: row.get(8)?,
             };
-            if query.is_empty()
-                || item.display_text().to_lowercase().contains(&query)
-                || item.source_exe.to_lowercase().contains(&query)
-            {
-                items.push(item);
+            let hit = if query.is_empty() {
+                None
+            } else {
+                let hit = find_folded(&item.display_text(), &query);
+                if hit.is_none() && !item.source_exe.to_lowercase().contains(&query) {
+                    continue;
+                }
+                hit
+            };
+            // display_text replaces CR/LF/tab with a single space, preserving byte offsets.
+            if let Some(body) = item.text.take() {
+                item.text = Some(preview_text(body, hit.map_or(0, |(start, _)| start)));
             }
+            items.push(item);
         }
         Ok(items)
+    }
+
+    pub fn thumbnail(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        let conn = self.connect()?;
+        let row: Option<(Vec<u8>, String)> = conn.query_row(
+            "SELECT protected_thumbnail, content_encoding FROM clips WHERE id=?1 AND kind='image' AND protected_thumbnail IS NOT NULL",
+            [id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        row.map(|(bytes, encoding)| decode_content(&bytes, ContentEncoding::parse(&encoding)?))
+            .transpose()
     }
 
     pub fn sources(&self) -> Result<Vec<String>> {
@@ -663,8 +682,13 @@ impl Storage {
     }
 
     fn evict_if_needed(&self) -> Result<()> {
-        let config = self.config.read().expect("config poisoned").clone();
-        let max_bytes = config.history.max_disk_mib * 1024 * 1024;
+        let (max_items, max_bytes) = {
+            let config = self.config.read().expect("config poisoned");
+            (
+                config.history.max_items,
+                config.history.max_disk_mib * 1024 * 1024,
+            )
+        };
         let connection = self.connect()?;
         loop {
             let (count, bytes): (i64, i64) = connection.query_row(
@@ -674,7 +698,7 @@ impl Storage {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if count as usize <= config.history.max_items && bytes.max(0) as u64 <= max_bytes {
+            if count as usize <= max_items && bytes.max(0) as u64 <= max_bytes {
                 break;
             }
             let victim: Option<(i64, Option<String>)> = connection
@@ -700,6 +724,51 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+/// Map a match in lowercase text back to the original UTF-8 byte range.
+/// Lowercasing can change byte length (K) or produce several code points (İ).
+pub fn find_folded(text: &str, folded_query: &str) -> Option<(usize, usize)> {
+    if folded_query.is_empty() {
+        return None;
+    }
+    let offset = text.to_lowercase().find(folded_query)?;
+    let end = offset + folded_query.len();
+    if text.is_ascii() {
+        return Some((offset, end));
+    }
+    let mut folded = 0;
+    let mut start = None;
+    for (byte, ch) in text.char_indices() {
+        folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if folded > offset {
+            start.get_or_insert(byte);
+        }
+        if folded >= end {
+            return Some((start?, byte + ch.len_utf8()));
+        }
+    }
+    None
+}
+
+fn preview_text(text: String, offset: usize) -> String {
+    const LIMIT: usize = 180;
+    if text.chars().nth(LIMIT).is_none() {
+        return text;
+    }
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .nth(7)
+        .map_or(0, |(i, _)| i);
+    let mut excerpt: String = text[start..].chars().take(LIMIT).collect();
+    if start + excerpt.len() < text.len() {
+        excerpt.push('…');
+    }
+    if start > 0 {
+        excerpt.insert(0, '…');
+    }
+    excerpt
 }
 
 fn file_size(path: &std::path::Path) -> u64 {
@@ -1042,6 +1111,110 @@ mod tests {
             ClipPayload::ImagePng(_) => panic!("expected text"),
         }
         drop(storage);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn long_text_is_searched_in_full_but_only_a_short_excerpt_reaches_the_list() {
+        let root = temporary_root("history-excerpt");
+        let store =
+            Storage::open(root.clone(), Arc::new(RwLock::new(AppConfig::default()))).unwrap();
+        let text = format!("{}\nR&D 中文搜索 {}", "🌍".repeat(8000), "尾".repeat(1200));
+        store
+            .store(ClipPayload::Text(text.clone()), "notes.exe")
+            .unwrap();
+        let result = store.list("r&d 中文").unwrap();
+        let row = &result[0];
+        assert!(row.display_text().contains("R&D 中文"));
+        assert!(row.display_text().chars().count() <= 182);
+        assert!(matches!(store.payload(row.id).unwrap(),ClipPayload::Text(full) if full==text));
+        assert!(
+            store
+                .query_history("", None, None, || true)
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_only_opens_thumbnails_on_demand_and_skips_filtered_bodies() {
+        let root = temporary_root("history-thumbnail");
+        let store =
+            Storage::open(root.clone(), Arc::new(RwLock::new(AppConfig::default()))).unwrap();
+        let png = encode_png(&DynamicImage::new_rgba8(48, 20)).unwrap();
+        store.store_image(&png, "draw.exe", false).unwrap();
+        store.store_text("not a PNG", "notes.exe", false).unwrap();
+        let image_id = store
+            .list_filtered("", Some(ClipKind::Image), None)
+            .unwrap()[0]
+            .id;
+        let thumb = store.thumbnail(image_id).unwrap().unwrap();
+        assert!(image::load_from_memory(&thumb).is_ok());
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE clips SET content_encoding='invalid' WHERE kind='text'",
+                [],
+            )
+            .unwrap();
+        let rows = store.list_filtered("", None, Some("DRAW.EXE")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, image_id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_history_search_200_rows_preserves_pins_and_reports_query_p95() {
+        use std::time::Instant;
+        let root = temporary_root("history-mixed");
+        let store =
+            Storage::open(root.clone(), Arc::new(RwLock::new(AppConfig::default()))).unwrap();
+        let dpapi = protect(b"test").is_ok();
+        for i in 0..200 {
+            if i % 5 == 0 {
+                let image = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+                    72,
+                    40,
+                    Rgba([i as u8, 50, 100, 255]),
+                ));
+                store
+                    .store_image(
+                        &encode_png(&image).unwrap(),
+                        "draw.exe",
+                        dpapi && i % 2 == 0,
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .store_text(
+                        &format!("项目 {i} · 示例中文"),
+                        "notes.exe",
+                        dpapi && i % 8 == 0,
+                    )
+                    .unwrap();
+            }
+        }
+        store.set_pinned(1, true).unwrap();
+        let start = Instant::now();
+        let rows = store.list("").unwrap();
+        let initial = start.elapsed();
+        assert_eq!(rows.len(), 200);
+        assert_eq!(rows[0].id, 1);
+        let mut times = Vec::new();
+        for offset in 0..20 {
+            let query = if offset % 2 == 0 { "中文" } else { "图片" };
+            let start = Instant::now();
+            let hits = store.list(query).unwrap();
+            times.push(start.elapsed());
+            assert_eq!(hits.len(), if offset % 2 == 0 { 160 } else { 40 });
+        }
+        times.sort();
+        eprintln!(
+            "200 mixed rows, DPAPI={dpapi}, list={initial:?}, query p95={:?}",
+            times[18]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

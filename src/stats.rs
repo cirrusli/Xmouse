@@ -38,7 +38,9 @@ impl Period {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    Success,
+    Submitted,
+    Confirmed,
+    Unknown,
     Failed,
     Unrecognized,
     Cancelled,
@@ -49,7 +51,9 @@ pub enum Outcome {
 impl Outcome {
     pub fn key(self) -> &'static str {
         match self {
-            Self::Success => "success",
+            Self::Submitted => "submitted",
+            Self::Confirmed => "confirmed",
+            Self::Unknown => "unknown",
             Self::Failed => "failed",
             Self::Unrecognized => "unrecognized",
             Self::Cancelled => "cancelled",
@@ -77,7 +81,9 @@ pub struct GestureRank {
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub attempts: u64,
-    pub successes: u64,
+    pub submitted: u64,
+    pub confirmed: u64,
+    pub unknown: u64,
     pub failures: u64,
     pub unrecognized: u64,
     pub cancelled: u64,
@@ -150,12 +156,14 @@ fn snapshot_at(connection: &Connection, period: Period, now: i64) -> Result<Snap
     let pattern = period.strftime_pattern();
     let mut snapshot = connection.query_row(
         "SELECT COUNT(*),
-                COALESCE(SUM(outcome = 'success'), 0),
+                COALESCE(SUM(outcome IN ('success', 'submitted', 'confirmed', 'unknown')), 0),
                 COALESCE(SUM(outcome = 'failed'), 0),
                 COALESCE(SUM(outcome = 'unrecognized'), 0),
                 COALESCE(SUM(outcome = 'cancelled'), 0),
                 COALESCE(SUM(outcome = 'disabled'), 0),
-                COALESCE(SUM(outcome = 'too_short'), 0)
+                COALESCE(SUM(outcome = 'too_short'), 0),
+                COALESCE(SUM(outcome = 'confirmed'), 0),
+                COALESCE(SUM(outcome = 'unknown'), 0)
          FROM gesture_events
          WHERE strftime(?1, occurred_at, 'unixepoch', 'localtime') =
                strftime(?1, ?2, 'unixepoch', 'localtime')",
@@ -163,7 +171,9 @@ fn snapshot_at(connection: &Connection, period: Period, now: i64) -> Result<Snap
         |row| {
             Ok(Snapshot {
                 attempts: row.get(0)?,
-                successes: row.get(1)?,
+                submitted: row.get(1)?,
+                confirmed: row.get(7)?,
+                unknown: row.get(8)?,
                 failures: row.get(2)?,
                 unrecognized: row.get(3)?,
                 cancelled: row.get(4)?,
@@ -244,7 +254,7 @@ mod tests {
         insert_event(
             &connection,
             now,
-            event(Some(GestureId::Right), Outcome::Success),
+            event(Some(GestureId::Right), Outcome::Submitted),
         )
         .unwrap();
         insert_event(
@@ -259,19 +269,19 @@ mod tests {
         insert_event(
             &connection,
             now - 86_400,
-            event(Some(GestureId::Left), Outcome::Success),
+            event(Some(GestureId::Left), Outcome::Submitted),
         )
         .unwrap();
         insert_event(
             &connection,
             now - 40 * 86_400,
-            event(Some(GestureId::Up), Outcome::Success),
+            event(Some(GestureId::Up), Outcome::Submitted),
         )
         .unwrap();
 
         let day = snapshot_at(&connection, Period::Day, now).unwrap();
         assert_eq!(day.attempts, 5);
-        assert_eq!(day.successes, 1);
+        assert_eq!(day.submitted, 1);
         assert_eq!(day.failures, 1);
         assert_eq!(day.unrecognized, 1);
         assert_eq!(day.cancelled, 1);
@@ -285,6 +295,21 @@ mod tests {
         let year = snapshot_at(&connection, Period::Year, now).unwrap();
         assert_eq!(year.attempts, 7);
         assert_eq!(year.ranking.iter().map(|rank| rank.count).sum::<u64>(), 4);
+    }
+
+    #[test]
+    fn legacy_success_is_a_submission_but_not_a_confirmation() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        for key in ["success", "submitted", "confirmed", "unknown", "failed"] {
+            db.execute("INSERT INTO gesture_events (occurred_at,gesture_key,outcome,sample_count) VALUES (1000,'up',?1,16)", [key]).unwrap();
+        }
+        let s = snapshot_at(&db, Period::Day, 1000).unwrap();
+        assert_eq!(
+            (s.attempts, s.submitted, s.confirmed, s.unknown, s.failures),
+            (5, 4, 1, 1, 1)
+        );
+        assert_eq!(s.ranking[0].count, 5);
     }
 
     #[test]

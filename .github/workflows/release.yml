@@ -71,7 +71,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.package.outputs.version }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $notes = "docs/RELEASE-NOTES-$($env:RELEASE_VERSION).md"
+          $notes = "docs/releases/RELEASE-NOTES-$($env:RELEASE_VERSION).md"
           $existing = gh release view $tag --json isDraft 2>$null
           if ($LASTEXITCODE -eq 0) {
             if (-not ($existing | ConvertFrom-Json).isDraft) {

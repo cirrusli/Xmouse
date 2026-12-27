@@ -72,7 +72,7 @@ flowchart LR
 
 钩子线程同时注册进程外 `EVENT_SYSTEM_FOREGROUND` WinEvent。前台切换且当前没有正在绘制的轨迹时，线程先安装新的 `WH_MOUSE_LL`，再原子替换并卸载旧句柄；这样可以恢复被 Windows 静默移除或在高完整性窗口期间受隔离的钩子。若前台一直不变，钩子线程使用 30 秒低频消息计时器重装一次，绘制中跳过。WinEvent 还记录最近活跃的非 Xmouse 顶层窗口及其进程规则命中状态，供“应用保护”页选择目标，并让常见的前台触发只做原子 PID/布尔值比较。后台窗口首次命中才按需查询进程名。不存在模拟心跳输入或高频空闲轮询；钩子热路径对配置和轨迹状态只尝试非阻塞锁，空闲按下时若遇竞争可直接放行，活动会话松键争锁则请求延迟清理。
 
-托盘图标在 `WM_CREATE` 初次注册，若 Explorer 尚未就绪则每秒重试，最多 60 次；收到系统的 `TaskbarCreated` 广播时重新注册。广播也可能由 DPI 变化产生，因此 `NIM_ADD` 失败时再尝试 `NIM_MODIFY`。注册结果和进程生命周期写入不含剪贴板正文的本地日志。
+托盘图标在 `WM_CREATE` 初次注册。任务栏重建（`TaskbarCreated`）或系统唤醒（`PBT_APMRESUMEAUTOMATIC`）时，`tray.rs` 对已注册图标先尝试更新，图标丢失才重新添加；初次注册或重试则先添加、再尝试更新。每轮含首次最多尝试 60 次，失败间隔 1 秒；成功、耗尽或销毁时停止计时，下一次重建或唤醒可重新开始。没有常驻探测。
 
 命中 `Shell_TrayWnd`、`Shell_SecondaryTrayWnd`、`NotifyIconOverflowWindow`、`TaskListThumbnailWnd`、`Xaml_WindowedPopupClass` 或 `#32768` 的右键直接交由 Windows，避免任务栏、托盘和系统菜单进入手势状态机。
 

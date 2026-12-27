@@ -16,6 +16,7 @@ use crate::{
     resources::{ProcessUsage, UsageSampler},
     stats::{GestureStats, Period as StatsPeriod, Snapshot as StatsSnapshot},
     storage::{ClipKind, ClipPayload, Storage},
+    tray::{ATTEMPT_LIMIT, Event as TrayEvent, Registration},
     ui::{
         format::{format_bytes, format_uptime},
         gesture_editor,
@@ -80,8 +81,8 @@ use windows_sys::Win32::{
             TRACKMOUSEEVENT, TrackMouseEvent, VK_DELETE, VK_ESCAPE, VK_RETURN,
         },
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-            Shell_NotifyIconW, ShellExecuteW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+            ShellExecuteW,
         },
         WindowsAndMessaging::{
             AppendMenuW, BM_CLICK, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -95,19 +96,19 @@ use windows_sys::Win32::{
             LoadCursorW, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
             MB_YESNO, MENUINFO, MENUITEMINFOW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
             MFT_OWNERDRAW, MIIM_DATA, MIIM_FTYPE, MIM_BACKGROUND, MSG, MessageBoxW,
-            PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-            SetLayeredWindowAttributes, SetMenuInfo, SetMenuItemInfoW, SetTimer, SetWindowPos,
-            SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_ACTIVATE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-            WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-            WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
-            WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SHOWWINDOW, WM_TIMER,
-            WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_OVERLAPPED,
-            WS_POPUP, WS_SYSMENU,
+            PBT_APMRESUMEAUTOMATIC, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+            SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
+            SetForegroundWindow, SetLayeredWindowAttributes, SetMenuInfo, SetMenuItemInfoW,
+            SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WA_INACTIVE,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+            WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+            WM_DRAWITEM, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MEASUREITEM, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
+            WM_SHOWWINDOW, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
+            WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
         },
     },
 };
@@ -130,7 +131,6 @@ const IDM_GESTURE_EXCLUSION_BASE: usize = 5000;
 const RESOURCE_TIMER_ID: usize = 2;
 const TRAY_RETRY_TIMER_ID: usize = 3;
 const OVERLAY_WATCHDOG_TIMER_ID: usize = 4;
-const TRAY_RETRY_LIMIT: u8 = 60;
 const TRAY_RETRY_DELAY_MS: u32 = 1_000;
 const WM_APP_HISTORY_ROWS: u32 = 0x800B;
 const WM_APP_HISTORY_PREVIEW_READY: u32 = 0x8008;
@@ -189,8 +189,7 @@ struct AppState {
     history_kind_filter: Option<ClipKind>,
     history_source_filter: Option<String>,
     history_origin: isize,
-    tray_added: bool,
-    tray_retry_count: u8,
+    tray: Registration,
     font_body: HFONT,
     font_section: HFONT,
     font_title: HFONT,
@@ -321,8 +320,7 @@ pub fn run() -> Result<()> {
         history_kind_filter: None,
         history_source_filter: None,
         history_origin: 0,
-        tray_added: false,
-        tray_retry_count: 0,
+        tray: Registration::Stopped,
         font_body,
         font_section,
         font_title,
@@ -856,9 +854,7 @@ unsafe extern "system" fn main_proc(
     if taskbar_created != 0 && message == taskbar_created {
         if let Some(state) = state_mut() {
             logging::info("托盘图标", "收到 TaskbarCreated，重新注册");
-            state.tray_added = false;
-            state.tray_retry_count = 0;
-            add_tray_icon(state);
+            register_tray(state, TrayEvent::TaskbarCreated);
         }
         return 0;
     }
@@ -886,7 +882,7 @@ unsafe extern "system" fn main_proc(
                     Ok(()) => logging::info("鼠标释放监听", "原始输入注册成功"),
                     Err(error) => logging::error("鼠标释放监听", &error),
                 }
-                add_tray_icon(state);
+                register_tray(state, TrayEvent::Startup);
             }
             0
         }
@@ -1297,10 +1293,15 @@ unsafe extern "system" fn main_proc(
             }
             0
         }
-        WM_TIMER if wparam == TRAY_RETRY_TIMER_ID => {
-            unsafe { KillTimer(hwnd, TRAY_RETRY_TIMER_ID) };
+        WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC as usize => {
             if let Some(state) = state_mut() {
-                add_tray_icon(state);
+                register_tray(state, TrayEvent::Resume);
+            }
+            1
+        }
+        WM_TIMER if wparam == TRAY_RETRY_TIMER_ID => {
+            if let Some(state) = state_mut() {
+                register_tray(state, TrayEvent::Retry);
             }
             0
         }
@@ -3810,64 +3811,50 @@ fn show_toast(state: &mut AppState) {
     }
 }
 
-fn add_tray_icon(state: &mut AppState) {
-    if state.tray_added {
-        return;
+fn register_tray(state: &mut AppState, event: TrayEvent) {
+    let hwnd = state.main_hwnd;
+    if matches!(state.tray, Registration::Pending(_)) {
+        unsafe { KillTimer(hwnd, TRAY_RETRY_TIMER_ID) };
     }
-    let mut data = tray_data(state.main_hwnd);
+    let mut data = tray_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_APP_TRAY;
     let instance = unsafe { GetModuleHandleW(ptr::null()) } as HINSTANCE;
     data.hIcon = load_app_icon(instance);
     copy_wide_fixed(&mut data.szTip, "Xmouse");
-    if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0 {
-        state.tray_added = true;
-        state.tray_retry_count = 0;
-        unsafe { KillTimer(state.main_hwnd, TRAY_RETRY_TIMER_ID) };
-        logging::info("托盘图标", "注册成功");
-    } else if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
-        // TaskbarCreated is also broadcast on some DPI changes, when the
-        // existing icon may still be registered rather than missing.
-        state.tray_added = true;
-        state.tray_retry_count = 0;
-        unsafe { KillTimer(state.main_hwnd, TRAY_RETRY_TIMER_ID) };
-        logging::info("托盘图标", "图标已存在，更新成功");
-    } else {
-        state.tray_retry_count = state.tray_retry_count.saturating_add(1);
-        if state.tray_retry_count == 1 || state.tray_retry_count == TRAY_RETRY_LIMIT {
-            logging::error(
-                "托盘图标",
-                format!(
-                    "注册失败，第 {} 次，Windows 错误 {}",
-                    state.tray_retry_count,
-                    unsafe { GetLastError() }
-                ),
-            );
-        }
-        if state.tray_retry_count < TRAY_RETRY_LIMIT
-            && unsafe {
-                SetTimer(
-                    state.main_hwnd,
-                    TRAY_RETRY_TIMER_ID,
-                    TRAY_RETRY_DELAY_MS,
-                    None,
-                )
-            } == 0
-        {
-            logging::error("托盘图标", "创建重试计时器失败");
+    let Some(next) = state
+        .tray
+        .attempt(event, |cmd| unsafe { Shell_NotifyIconW(cmd, &data) != 0 })
+    else {
+        return;
+    };
+    state.tray = next;
+    match next {
+        Registration::Registered => logging::info("托盘图标", "注册成功"),
+        Registration::Stopped => logging::error(
+            "托盘图标",
+            format!("注册失败，已尝试 {ATTEMPT_LIMIT} 次；等待任务栏重建或系统唤醒"),
+        ),
+        Registration::Pending(count) => {
+            if unsafe { SetTimer(hwnd, TRAY_RETRY_TIMER_ID, TRAY_RETRY_DELAY_MS, None) } == 0 {
+                state.tray = Registration::Stopped;
+                logging::error("托盘图标", "创建重试计时器失败");
+            } else if count == 1 {
+                logging::info("托盘图标", "暂未注册，等待任务栏就绪后重试");
+            }
         }
     }
 }
 
 fn remove_tray_icon(state: &mut AppState) {
     unsafe { KillTimer(state.main_hwnd, TRAY_RETRY_TIMER_ID) };
-    if state.tray_added {
+    if state.tray == Registration::Registered {
         let data = tray_data(state.main_hwnd);
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &data);
         }
-        state.tray_added = false;
     }
+    state.tray = Registration::Stopped;
 }
 
 fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {

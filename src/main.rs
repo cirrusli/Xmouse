@@ -17,6 +17,7 @@ mod resources;
 mod self_test;
 mod stats;
 mod storage;
+mod tray;
 mod ui;
 mod window_rules;
 
